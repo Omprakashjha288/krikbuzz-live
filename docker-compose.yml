@@ -1,0 +1,452 @@
+services:
+  # -------------------------
+  # Data & Messaging Infra
+  # -------------------------
+  mongodb:
+    image: mongo:7.0
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all"]
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - krikbuzz_internal
+
+  mongo-init:
+    image: mongo:7.0
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    command: >
+      mongosh --host mongodb:27017 --eval "
+        try { rs.status(); }
+        catch (e) { rs.initiate({_id:'rs0', members:[{_id:0, host:'mongodb:27017'}]}); }
+      "
+    networks:
+      - krikbuzz_internal
+
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+      - ./infrastructure/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-krikbuzz}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-krikbuzz_pass}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+      - ./infrastructure/rabbitmq/rabbitmq.conf:/etc/rabbitmq/rabbitmq.conf:ro
+    ports:
+      - "15672:15672" # Management UI for local dev
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - krikbuzz_internal
+
+  # -------------------------
+  # Monitoring Stack
+  # -------------------------
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    restart: unless-stopped
+    volumes:
+      - ./infrastructure/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - krikbuzz_internal
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3030:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - krikbuzz_internal
+
+  # -------------------------
+  # Internal Microservices (NO host port exposure!)
+  # -------------------------
+  auth-service:
+    build:
+      context: .
+      dockerfile: services/auth-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      AUTH_SERVICE_PORT: 3001
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@krikbuzz.live}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-ChangeMeAdmin123!}
+    expose:
+      - "3001"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  match-service:
+    build:
+      context: .
+      dockerfile: services/match-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      MATCH_SERVICE_PORT: 3002
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-change-this-internal-service-key}
+    expose:
+      - "3002"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3002/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  cricket-data-service:
+    build:
+      context: .
+      dockerfile: services/cricket-data-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      CRICKET_DATA_SERVICE_PORT: 3003
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-change-this-internal-service-key}
+      CRICKET_PROVIDER: ${CRICKET_PROVIDER:-cricapi}
+      CRICKET_API_BASE_URL: ${CRICKET_API_BASE_URL:-https://api.cricapi.com/v1}
+      CRICKET_API_KEY: ${CRICKET_API_KEY:-}
+      CRICKET_API_HOST: ${CRICKET_API_HOST:-}
+    expose:
+      - "3003"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3003/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  live-feed-service:
+    build:
+      context: .
+      dockerfile: services/live-feed-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      LIVE_FEED_SERVICE_PORT: 3004
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+    expose:
+      - "3004"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3004/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  prediction-service:
+    build:
+      context: .
+      dockerfile: services/prediction-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      PREDICTION_SERVICE_PORT: 3005
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+    expose:
+      - "3005"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3005/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  chat-service:
+    build:
+      context: .
+      dockerfile: services/chat-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      CHAT_SERVICE_PORT: 3006
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+      AI_SERVICE_URL: http://ai-service:3007
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-change-this-internal-service-key}
+    expose:
+      - "3006"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      ai-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3006/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  ai-service:
+    build:
+      context: .
+      dockerfile: services/ai-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      AI_SERVICE_PORT: 3007
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+    expose:
+      - "3007"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3007/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  simulator-service:
+    build:
+      context: .
+      dockerfile: services/simulator-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      SIMULATOR_SERVICE_PORT: 3008
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      INTERNAL_SERVICE_KEY: ${INTERNAL_SERVICE_KEY:-change-this-internal-service-key}
+      SIMULATOR_AUTO_START: ${SIMULATOR_AUTO_START:-true}
+      SIMULATOR_BALL_INTERVAL_MS: ${SIMULATOR_BALL_INTERVAL_MS:-3000}
+      ALLOW_STANDALONE_MONGO_FALLBACK: "true"
+    expose:
+      - "3008"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      mongo-init:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3008/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: services/notification-service/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      NOTIFICATION_SERVICE_PORT: 3009
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongodb:27017/krikbuzz?replicaSet=rs0}
+      RABBITMQ_URL: ${RABBITMQ_URL:-amqp://krikbuzz:krikbuzz_pass@rabbitmq:5672}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+    expose:
+      - "3009"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3009/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  # -------------------------
+  # Public Entry Points
+  # -------------------------
+  api-gateway:
+    build:
+      context: .
+      dockerfile: services/api-gateway/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: production
+      API_GATEWAY_PORT: 8080
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000,http://localhost:5173}
+      JWT_SECRET: ${JWT_SECRET:-change-this-to-a-long-random-secret-at-least-32-chars}
+      AUTH_SERVICE_URL: http://auth-service:3001
+      MATCH_SERVICE_URL: http://match-service:3002
+      CRICKET_DATA_SERVICE_URL: http://cricket-data-service:3003
+      LIVE_FEED_SERVICE_URL: http://live-feed-service:3004
+      PREDICTION_SERVICE_URL: http://prediction-service:3005
+      CHAT_SERVICE_URL: http://chat-service:3006
+      AI_SERVICE_URL: http://ai-service:3007
+      SIMULATOR_SERVICE_URL: http://simulator-service:3008
+      NOTIFICATION_SERVICE_URL: http://notification-service:3009
+    ports:
+      - "8080:8080"
+    depends_on:
+      auth-service:
+        condition: service_healthy
+      match-service:
+        condition: service_healthy
+      live-feed-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - krikbuzz_internal
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8080}
+        VITE_WS_BASE_URL: ${VITE_WS_BASE_URL:-ws://localhost:8080}
+    restart: unless-stopped
+    ports:
+      - "3000:80"
+    depends_on:
+      - api-gateway
+    networks:
+      - krikbuzz_internal
+
+volumes:
+  mongodb_data:
+  redis_data:
+  rabbitmq_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  krikbuzz_internal:
+    driver: bridge
+

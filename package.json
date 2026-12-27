@@ -1,0 +1,33 @@
+{
+  "name": "krikbuzz-live",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Krikbuzz Live - Real-Time Cricket Platform with AI and Microservices",
+  "workspaces": [
+    "shared",
+    "services/*"
+  ],
+  "scripts": {
+    "dev:local": "node scripts/dev-local.js",
+    "test": "jest --runInBand",
+    "test:unit": "jest --runInBand tests/unit",
+    "test:integration": "jest --runInBand tests/integration",
+    "test:frontend": "npm --prefix frontend run test",
+    "test:e2e": "npx playwright test",
+    "build:frontend": "npm --prefix frontend run build",
+    "lint:check": "node -e \"console.log('No lint errors configured')\"",
+    "docker:up": "docker compose up --build -d",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.48.2",
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
+

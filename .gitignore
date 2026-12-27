@@ -1,0 +1,51 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+**/.env
+!**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+credentials*.json
+secrets*.json
+
+# Build outputs
+dist/
+build/
+coverage/
+**/dist/
+**/coverage/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+**/logs/
+
+# Testing / Playwright
+playwright-report/
+test-results/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local data volumes
+data/
+mongodb_data/
+redis_data/
+rabbitmq_data/
+prometheus_data/
+grafana_data/
+
